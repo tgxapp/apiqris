@@ -6,17 +6,23 @@ Satu transaksi = satu key: ``apiqris:{ref_id}:{trx_reference}``.
 - Saat callback webhook: record yang sama di-update dengan status pembayaran.
 
 Klien (bot) membaca key tersebut untuk mengetahui status terkini.
-TTL diatur ``DEPOSIT_TTL`` dan di-reset setiap kali key ditulis ulang.
+TTL diatur ``DEPOSIT_TTL`` (2 jam) dan ``DEPOSIT_TTL_PAID`` (30 menit untuk
+record lunas); TTL di-reset setiap kali key ditulis ulang.
 """
 
 from __future__ import annotations
 
 import json
+import secrets
+from datetime import datetime
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from redis.asyncio import Redis
 
-from config.config import DEPOSIT_TTL, REDIS_URL
+from config.config import DEPOSIT_TTL, DEPOSIT_TTL_PAID, REDIS_URL
+
+WIB = ZoneInfo("Asia/Jakarta")
 
 _redis: Redis | None = None
 
@@ -43,16 +49,84 @@ async def close_redis() -> None:
     _redis = None
 
 
+def deposit_ttl(record: dict[str, Any] | None = None) -> int:
+    """Pilih TTL sesuai status: sudah lunas 30 menit, selain itu 2 jam.
+
+    Status dianggap ``paid`` untuk nilai ``paid``/``success`` (kedua gateway
+    memakai istilah berbeda di field ``status`` record).
+    """
+    status = str((record or {}).get("status") or "").strip().lower()
+    return DEPOSIT_TTL_PAID if status in ("paid", "success") else DEPOSIT_TTL
+
+
 def deposit_key(ref_id: str, trx_reference: str) -> str:
     """Key deposit: ``apiqris:{ref_id}:{trx_reference}``."""
     return f"apiqris:{str(ref_id or '').strip()}:{str(trx_reference or '').strip()}"
 
 
+def _is_active_pending(record: dict[str, Any] | None) -> bool:
+    """True bila record masih menunggu bayar (bukan paid/expired/cancelled).
+
+    Record dikatakan ``pending`` bila status kosong atau ``pending``.
+    Bila punya ``expired_at`` yang terparse, harus belum lewat.
+    """
+    data = record or {}
+    status = str(data.get("status") or "").strip().lower()
+    if status and status not in ("pending",):
+        return False
+    expired_at = str(data.get("expired_at") or "").strip()
+    if expired_at:
+        for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"):
+            try:
+                if datetime.strptime(expired_at[:19], fmt).replace(tzinfo=WIB) < datetime.now(WIB):
+                    return False
+            except ValueError:
+                continue
+    return True
+
+
+async def active_totals() -> set[int]:
+    """Kumpulan total_bayar semua record yang masih pending & belum expired.
+
+    Dipakai create invoice agar total yang harus dibayar tidak kembar dengan
+    invoice aktif lain. Record paid/expired/cancelled diabaikan — total
+    kembar dengan itu tidak masalah.
+    """
+    totals: set[int] = set()
+    try:
+        async for key in get_redis().scan_iter(match="apiqris:*:*", count=100):
+            raw = await get_redis().get(key)
+            if not raw:
+                continue
+            try:
+                record = json.loads(raw)
+            except ValueError:
+                continue
+            if not isinstance(record, dict) or not _is_active_pending(record):
+                continue
+            total = record.get("total_bayar")
+            try:
+                total = int(total)
+            except (TypeError, ValueError):
+                continue
+            if total > 0:
+                totals.add(total)
+    except Exception as exc:  # Redis down — jangan blokir create.
+        print(f"[REDIS] active_totals gagal: {exc}", flush=True)
+    return totals
+
+
+async def is_total_taken(total: int) -> bool:
+    """True bila ``total`` sudah dipakai invoice aktif lain (pending)."""
+    return int(total or 0) in await active_totals()
+
+
 async def save_deposit(ref_id: str, trx_reference: str, data: dict[str, Any]) -> None:
     """Simpan record awal invoice (dipanggil saat create sukses)."""
     key = deposit_key(ref_id, trx_reference)
-    await get_redis().set(key, json.dumps(data), ex=DEPOSIT_TTL)
-    print(f"[REDIS] set {key} ttl={DEPOSIT_TTL}", flush=True)
+    ttl = deposit_ttl(data)
+    await get_redis().set(key, json.dumps(data), ex=ttl)
+    print(f"[REDIS] set {key} ttl={ttl}", flush=True)
 
 
 async def find_deposit(ref_id: str) -> tuple[str, dict] | None:
@@ -100,5 +174,6 @@ async def update_deposit(ref_id: str, trx_reference: str, fields: dict[str, Any]
     else:
         key = deposit_key(ref_id, trx_reference or "unknown")
         record = {"ref_id": ref_id, "trx_reference": trx_reference, **fields}
-    await get_redis().set(key, json.dumps(record), ex=DEPOSIT_TTL)
-    print(f"[REDIS] set {key} ttl={DEPOSIT_TTL}", flush=True)
+    ttl = deposit_ttl(record)
+    await get_redis().set(key, json.dumps(record), ex=ttl)
+    print(f"[REDIS] set {key} ttl={ttl}", flush=True)

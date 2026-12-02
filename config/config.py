@@ -51,8 +51,11 @@ WIJAYAPAY_CALLBACK_IP = (os.getenv("WIJAYAPAY_CALLBACK_IP") or "").strip()
 # Contoh: redis://127.0.0.1:6379/0 . Kosong = callback tidak disimpan
 # (hanya diverifikasi + dicatat di log).
 REDIS_URL = (os.getenv("REDIS_URL") or "").strip()
-# Masa hidup key deposit di Redis (detik) = 7 hari.
-DEPOSIT_TTL = 7 * 24 * 60 * 60
+# Masa hidup key deposit di Redis (detik):
+# - Saat dibuat / masih pending   = 2 jam.
+# - Setelah lunas (paid/success)  = 30 menit (beri waktu bot membaca status).
+DEPOSIT_TTL = 2 * 60 * 60
+DEPOSIT_TTL_PAID = 30 * 60
 
 # --- auth klien API (dikirim di body JSON sebagai "api_key") ---
 # Kosong di .env = semua request ditolak.

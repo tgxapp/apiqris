@@ -24,8 +24,8 @@ from fastapi import APIRouter, BackgroundTasks
 from pydantic import BaseModel
 
 from config.config import MAX_AMOUNT, MIN_AMOUNT, REDIS_URL, check_api_key
-from data.redis import save_deposit
-from services.paykita import create_order, new_ref_id
+from data.redis import is_total_taken, save_deposit
+from services.paykita import cancel_order, create_order, new_ref_id
 
 WIB = ZoneInfo("Asia/Jakarta")
 
@@ -124,18 +124,42 @@ async def create_me_endpoint(
         )
 
     ref_id = new_ref_id()
-    order = await create_order(amount=payload.amount, reference=ref_id)
-    if not order or order.get("status") is False:
-        msg = str((order or {}).get("message") or "create gagal")
-        print(f"[CREATE-ME] gagal device={device} user={payload.user_id}: {msg}", flush=True)
-        return _fail(
-            message=msg,
-            device=device,
-            user_id=payload.user_id,
-            nominal=payload.amount,
-        )
+    # Buat order, lalu cek totalnya (pay_amount = nominal + fee + kode unik
+    # versi PayKita): bila kembar dengan invoice aktif (pending, belum
+    # expired) lain di Redis, order di-cancel lalu dibuat ulang (maks 5
+    # percobaan). Duplikat dengan invoice paid/expired tidak masalah.
+    attempts = 5
+    for attempt in range(1, attempts + 1):
+        order = await create_order(amount=payload.amount, reference=ref_id)
+        if not order or order.get("status") is False:
+            msg = str((order or {}).get("message") or "create gagal")
+            print(f"[CREATE-ME] gagal device={device} user={payload.user_id}: {msg}", flush=True)
+            return _fail(
+                message=msg,
+                device=device,
+                user_id=payload.user_id,
+                nominal=payload.amount,
+            )
 
-    pay_amount = int(order.get("pay_amount") or 0)
+        pay_amount = int(order.get("pay_amount") or 0)
+        if not REDIS_URL or pay_amount <= 0 or not await is_total_taken(pay_amount):
+            break
+
+        print(
+            f"[CREATE-ME] total {pay_amount} kembar dengan invoice aktif "
+            f"(percobaan {attempt}/{attempts}) - cancel & buat ulang",
+            flush=True,
+        )
+        if attempt < attempts:
+            cancelled = await cancel_order(str(order.get("order_id") or ""))
+            if not cancelled.get("status"):
+                print(
+                    f"[CREATE-ME] cancel order {order.get('order_id')} gagal - "
+                    "lanjut pakai order ini",
+                    flush=True,
+                )
+                break
+            ref_id = new_ref_id()
     resp = CreateMeResponse(
         status="create_ok",
         device=device,

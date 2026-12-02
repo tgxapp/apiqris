@@ -8,7 +8,7 @@ from fastapi import APIRouter, BackgroundTasks
 from pydantic import BaseModel
 
 from config.config import MAX_AMOUNT, MIN_AMOUNT, REDIS_URL, check_api_key
-from data.redis import save_deposit
+from data.redis import is_total_taken, save_deposit
 from services.wijayapay import create_qris
 
 WIB = ZoneInfo("Asia/Jakarta")
@@ -106,19 +106,34 @@ async def create_qris_endpoint(
             nominal=payload.amount,
         )
 
-    body = await create_qris(
-        amount=payload.amount,
-        user_id=payload.user_id,
-        device=device,
-    )
-    if not body or body.get("status") is False:
-        msg = str((body or {}).get("message") or "create gagal")
-        print(f"[CREATE] gagal device={device} user={payload.user_id}: {msg}", flush=True)
-        return _fail(
-            message=msg,
-            device=device,
+    # Buat invoice, lalu cek totalnya: bila kembar dengan invoice aktif
+    # (pending, belum expired) lain di Redis, buat ulang (maks 5 percobaan).
+    # Duplikat dengan invoice paid/expired tidak masalah.
+    attempts = 5
+    for attempt in range(1, attempts + 1):
+        body = await create_qris(
+            amount=payload.amount,
             user_id=payload.user_id,
-            nominal=payload.amount,
+            device=device,
+        )
+        if not body or body.get("status") is False:
+            msg = str((body or {}).get("message") or "create gagal")
+            print(f"[CREATE] gagal device={device} user={payload.user_id}: {msg}", flush=True)
+            return _fail(
+                message=msg,
+                device=device,
+                user_id=payload.user_id,
+                nominal=payload.amount,
+            )
+
+        total = int(body.get("total_bayar") or 0)
+        if not REDIS_URL or total <= 0 or not await is_total_taken(total):
+            break
+
+        print(
+            f"[CREATE] total {total} kembar dengan invoice aktif "
+            f"(percobaan {attempt}/{attempts}) - buat ulang",
+            flush=True,
         )
 
     resp = CreateQrisResponse(

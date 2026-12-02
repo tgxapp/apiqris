@@ -98,6 +98,10 @@ Keterangan:
 - `nominal + unique_code = total` — kode unik 1-99 dibuat lokal agar nilai
   yang dibayar unik per invoice. Fee gateway dipotong dari penerima
   merchant (`total_bayar` == nilai yang dikirim).
+- **Anti-duplikat total**: setelah invoice dibuat, `total_bayar`-nya dicek
+  ke Redis; bila kembar dengan invoice aktif lain (status `pending`, belum
+  expired), invoice **dibuat ulang** (maks 5 percobaan, kode unik baru).
+  Total kembar dengan invoice `paid`/`expired`/`cancelled` tidak masalah.
 - `device` tidak divalidasi terhadap daftar store (API mandiri) — hanya
   di-echo balik, masuk log, dan `customer_name` di WijayaPay
   (`<device>-<user_id>`) agar mudah direkonsiliasi.
@@ -198,7 +202,7 @@ curl -X POST http://127.0.0.1:2020/webhook \
 ```
 
 Data transaksi disimpan otomatis di Redis, **satu key per transaksi**:
-`apiqris:{ref_id}:{trx_reference}`, TTL 7 hari (di-reset tiap update).
+`apiqris:{ref_id}:{trx_reference}`, TTL 2 jam (di-reset tiap update).
 
 - **Saat create** — record awal disimpan via BackgroundTasks (tidak
   memperlambat respons) dengan `status: "pending"`: ref_id,
@@ -287,6 +291,10 @@ Keterangan:
 - **PayKita Mode Hybrid**: fee + kode unik ditambahkan PayKita sendiri,
   jadi `total` = `pay_amount` respons PayKita (`nominal + unique_code`).
   Nilai `unique_code` di respons hanya `total - nominal`.
+- **Anti-duplikat total**: setelah order dibuat, `pay_amount`-nya dicek ke
+  Redis; bila kembar dengan invoice aktif lain (pending, belum expired),
+  order **di-cancel lalu dibuat ulang** (maks 5 percobaan). Total kembar
+  dengan invoice `paid`/`expired`/`cancelled` tidak masalah.
 - `qris_string` = payload EMV QRIS (dirender bot jadi gambar QR);
   `qr_image` selalu kosong (PayKita tidak menyediakan URL gambar).
 - `checkout_url` = halaman pembayaran PayKita (opsional ditampilkan).
